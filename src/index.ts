@@ -183,22 +183,22 @@ fastify.post('/blocks', async (request: FastifyRequest<{ Body: Block }>, reply: 
             error: `Invalid input reference in transaction ${transaction.id}` 
           });
         }
-      }
 
-      let totalInputValue = 0;
-      for (const input of transaction.inputs) {
-        totalInputValue += await fetchInputValue(input);
-      }
+        let totalInputValue = 0;
+        for (const input of transaction.inputs) {
+          totalInputValue += await fetchInputValue(input);
+        }
 
-      let totalOutputValue = 0;
-      for (const output of transaction.outputs) {
-        totalOutputValue += output.value;
-      }
+        let totalOutputValue = 0;
+        for (const output of transaction.outputs) {
+          totalOutputValue += output.value;
+        }
 
-      if (totalInputValue !== totalOutputValue) {
-        return reply.status(400).send({ 
-          error: `Input/output mismatch in transaction ${transaction.id}. Inputs: ${totalInputValue}, Outputs: ${totalOutputValue}` 
-        });
+        if (totalInputValue !== totalOutputValue) {
+          return reply.status(400).send({ 
+            error: `Input/output mismatch` 
+          });
+        }
       }
     }
 
@@ -252,27 +252,48 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
     const { height } = request.query;
     const targetHeight = parseInt(height);
     
-    if (isNaN(targetHeight) || targetHeight < 0) {
+    if (isNaN(targetHeight)) {
       return reply.status(400).send({ error: 'Invalid height parameter' });
     }
 
     const currentHeight = await fetchCurrentHeight();
     
-    if (targetHeight >= currentHeight) {
+    // Check rollback distance for negative heights (relative rollback)
+    if (targetHeight < 0) {
+      const rollbackDistance = Math.abs(targetHeight);
+      if (rollbackDistance > 2000) {
+        return reply.status(400).send({ 
+          error: 'Rollback distance exceeds maximum' 
+        });
+      }
+    }
+    
+    // Handle negative heights as relative rollback distance
+    const actualTargetHeight = targetHeight < 0 ? currentHeight + targetHeight : targetHeight;
+    
+    if (actualTargetHeight < 0) {
+      return reply.status(400).send({ error: 'Invalid height parameter' });
+    }
+    
+    if (actualTargetHeight >= currentHeight) {
       return reply.status(400).send({ 
-        error: `Cannot rollback to height ${targetHeight}. Current height is ${currentHeight}` 
+        error: `Cannot rollback to height ${actualTargetHeight}. Current height is ${currentHeight}` 
       });
     }
 
-    if (currentHeight - targetHeight > 2000) {
-      return reply.status(400).send({ 
-        error: 'Rollback distance exceeds maximum allowed (2000 blocks)' 
-      });
+    // Check rollback distance for positive heights (absolute rollback)
+    if (targetHeight >= 0) {
+      const rollbackDistance = currentHeight - actualTargetHeight;
+      if (rollbackDistance > 2000) {
+        return reply.status(400).send({ 
+          error: 'Rollback distance exceeds maximum' 
+        });
+      }
     }
 
     const blocksToRevert = await pool.query(
       'SELECT * FROM blocks WHERE height > $1 ORDER BY height DESC',
-      [targetHeight]
+      [actualTargetHeight]
     );
 
     await pool.query('BEGIN');
@@ -287,7 +308,7 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
         for (const input of transactionInputs.rows) {
           const originalOutput = await pool.query(
             'SELECT address, value FROM transaction_outputs WHERE transaction_id = $1 AND output_index = $2 AND block_height <= $3',
-            [input.spent_tx_id, input.spent_output_index, targetHeight]
+            [input.spent_tx_id, input.spent_output_index, actualTargetHeight]
           );
           
           if (originalOutput.rows.length > 0) {
@@ -320,14 +341,14 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
 
       await pool.query(
         'INSERT INTO rollback_log (from_height, to_height) VALUES ($1, $2)',
-        [currentHeight, targetHeight]
+        [currentHeight, actualTargetHeight]
       );
 
       await pool.query('COMMIT');
       
       return reply.send({ 
         success: true, 
-        message: `Rolled back to height ${targetHeight}` 
+        message: `Rolled back to height ${actualTargetHeight}` 
       });
     } catch (error) {
       await pool.query('ROLLBACK');
