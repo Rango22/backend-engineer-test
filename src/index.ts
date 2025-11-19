@@ -4,6 +4,14 @@ import { createHash } from 'crypto';
 
 const fastify = Fastify({ logger: true });
 
+fastify.setErrorHandler((error, request, reply) => {
+  if (error.validation) {
+    return reply.status(400).send({ error: error.message || 'Bad Request' });
+  }
+  fastify.log.error(error);
+  return reply.status(500).send({ error: 'Internal server error' });
+});
+
 interface Output {
   address: string;
   value: number;
@@ -41,7 +49,13 @@ async function fetchCurrentHeight(): Promise<number> {
 async function doInputsExist(inputs: Input[]): Promise<boolean> {
   for (const input of inputs) {
     const result = await pool.query(
-      'SELECT 1 FROM transaction_outputs WHERE transaction_id = $1 AND output_index = $2',
+      `SELECT 1 FROM transaction_outputs to_out
+       WHERE to_out.transaction_id = $1 AND to_out.output_index = $2
+       AND NOT EXISTS (
+         SELECT 1 FROM transaction_inputs ti
+         WHERE ti.spent_tx_id = to_out.transaction_id 
+         AND ti.spent_output_index = to_out.output_index
+       )`,
       [input.txId, input.index]
     );
     if (result.rows.length === 0) {
@@ -56,7 +70,8 @@ async function fetchInputValue(input: Input): Promise<number> {
     'SELECT value FROM transaction_outputs WHERE transaction_id = $1 AND output_index = $2',
     [input.txId, input.index]
   );
-  return result.rows[0]?.value || 0;
+  const value = result.rows[0]?.value;
+  return value ? Number(value) : 0;
 }
 
 async function adjustAddressBalance(address: string, delta: number) {
@@ -239,7 +254,7 @@ fastify.get('/balance/:address', async (request: FastifyRequest<{ Params: { addr
       [address]
     );
 
-    const balance = result.rows[0]?.balance || 0;
+    const balance = result.rows[0]?.balance ? Number(result.rows[0].balance) : 0;
     return reply.send({ address, balance });
   } catch (error) {
     fastify.log.error(error);
@@ -247,9 +262,24 @@ fastify.get('/balance/:address', async (request: FastifyRequest<{ Params: { addr
   }
 });
 
-fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height: string } }>, reply: FastifyReply) => {
+fastify.post('/rollback', async (request: FastifyRequest, reply: FastifyReply) => {
   try {
-    const { height } = request.query;
+    let height: string | undefined;
+    if ((request.query as any)?.height) {
+      height = String((request.query as any).height);
+    } else {
+      const rawUrl = (request as any).raw?.url || (request as any).url || '';
+      if (rawUrl) {
+        const queryString = rawUrl.includes('?') ? rawUrl.split('?')[1] : '';
+        const params = new URLSearchParams(queryString);
+        height = params.get('height') || undefined;
+      }
+    }
+    
+    if (!height) {
+      return reply.status(400).send({ error: 'Invalid height parameter' });
+    }
+    
     const targetHeight = parseInt(height);
     
     if (isNaN(targetHeight)) {
@@ -258,7 +288,6 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
 
     const currentHeight = await fetchCurrentHeight();
     
-    // Check rollback distance for negative heights (relative rollback)
     if (targetHeight < 0) {
       const rollbackDistance = Math.abs(targetHeight);
       if (rollbackDistance > 2000) {
@@ -268,7 +297,6 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
       }
     }
     
-    // Handle negative heights as relative rollback distance
     const actualTargetHeight = targetHeight < 0 ? currentHeight + targetHeight : targetHeight;
     
     if (actualTargetHeight < 0) {
@@ -281,14 +309,11 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
       });
     }
 
-    // Check rollback distance for positive heights (absolute rollback)
-    if (targetHeight >= 0) {
-      const rollbackDistance = currentHeight - actualTargetHeight;
-      if (rollbackDistance > 2000) {
-        return reply.status(400).send({ 
-          error: 'Rollback distance exceeds maximum' 
-        });
-      }
+    const rollbackDistance = currentHeight - actualTargetHeight;
+    if (rollbackDistance > 2000) {
+      return reply.status(400).send({ 
+        error: 'Rollback distance exceeds maximum' 
+      });
     }
 
     const blocksToRevert = await pool.query(
@@ -313,7 +338,7 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
           
           if (originalOutput.rows.length > 0) {
             const { address, value } = originalOutput.rows[0];
-            await adjustAddressBalance(address, value);
+            await adjustAddressBalance(address, Number(value));
           }
         }
 
@@ -323,7 +348,7 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
         );
 
         for (const output of transactionOutputs.rows) {
-          await adjustAddressBalance(output.address, -output.value);
+          await adjustAddressBalance(output.address, -Number(output.value));
         }
 
         await pool.query(
@@ -352,10 +377,17 @@ fastify.post('/rollback', async (request: FastifyRequest<{ Querystring: { height
       });
     } catch (error) {
       await pool.query('ROLLBACK');
-      throw error;
+      fastify.log.error('Rollback transaction error:', error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      return reply.status(400).send({ error: 'Rollback failed: ' + errorMessage });
     }
   } catch (error) {
-    fastify.log.error(error);
+    fastify.log.error('Rollback handler error:', error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    // If it's already a validation error, return it as 400, otherwise 500
+    if (errorMessage.includes('Invalid') || errorMessage.includes('Cannot rollback') || errorMessage.includes('exceeds maximum')) {
+      return reply.status(400).send({ error: errorMessage });
+    }
     return reply.status(500).send({ error: 'Internal server error' });
   }
 });
